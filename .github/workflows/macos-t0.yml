@@ -52,8 +52,9 @@ jobs:
             fake-ip-range: 198.18.0.1/16
             fake-ip-range6: fdfe:dcba:9876::1/64
             fake-ip-filter: ["*.lan", "*.local"]
-            default-nameserver: [223.5.5.5]
-            nameserver: [223.5.5.5, 8.8.8.8]
+            default-nameserver: [8.8.8.8, 1.1.1.1]
+            nameserver: [8.8.8.8, 1.1.1.1]
+            direct-nameserver: [system]
           proxies:
             - { name: A-direct, type: direct, udp: true, interface-name: $IFACE }
             - { name: B-direct, type: direct, udp: true, interface-name: en99nonexistent }
@@ -82,19 +83,20 @@ jobs:
           os.environ['http_proxy']='http://127.0.0.1:7890'
           os.environ['https_proxy']='http://127.0.0.1:7890'
           try:
-              print(urllib.request.urlopen('https://api.ipify.org', timeout=10).read())
+              print(urllib.request.urlopen('http://example.org/', timeout=10).read())
           except Exception as e:
               print('python fetch error', e)
           time.sleep(5)
           PY
           sleep 2
-          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -60
+          { curl -s --max-time 5 -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -200; } || true
           sleep 4
           kill $(cat core.pid) || true; sleep 1
           echo '--- phase1 log'; cat phase1.log
 
       - name: "Phase 2: TUN mode (sudo)"
         run: |
+          trap 'sudo pkill -f "mihomo -d" || true' EXIT
           sed -i '' 's/^  enable: false/  enable: true/' config.yaml
           grep -A3 '^tun:' config.yaml
           ./mihomo -t -d . -f config.yaml
@@ -107,9 +109,9 @@ jobs:
           echo '--- curl direct (PROCESS-NAME -> B nonexistent, expect fail-closed)'
           curl -sS -m 10 http://example.org/ -o /dev/null -w 'http=%{http_code}\n' || echo "curl failed as expected exit=$?"
           echo '--- python direct (MATCH -> MAIN=A, expect success)'
-          python3 -c "import urllib.request; print(urllib.request.urlopen('https://api.ipify.org', timeout=10).read())" || echo 'python failed'
+          python3 -c "import urllib.request; print(urllib.request.urlopen('http://example.org/', timeout=10).read())" || echo 'python failed'
           echo '--- connections snapshot'
-          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -60
+          { curl -s --max-time 5 -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -200; } || true
           echo '--- stopping core'
           sudo pkill -f 'mihomo -d' || true; sleep 2
           echo '--- utun after stop'; ifconfig | grep -E '^utun' || echo 'no utun (restored)'
@@ -125,4 +127,3 @@ jobs:
             phase1.log
             phase2.log
             config.yaml
-            
