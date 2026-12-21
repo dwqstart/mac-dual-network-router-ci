@@ -10,3 +10,5 @@ routing tool on a GitHub Actions macOS runner (single NIC).
 Lane A is the runner's real default interface; lane B is a deliberately
 nonexistent interface so B-bound traffic must fail instead of leaking to A.
 No secrets, no personal data.
+
+<!-- trigger run -->
