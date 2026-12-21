@@ -1,0 +1,128 @@
+name: macOS T0 validation
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  t0:
+    runs-on: macos-14
+    timeout-minutes: 12
+    steps:
+      - name: Environment
+        run: |
+          sw_vers; uname -m; whoami
+          networksetup -listallhardwareports || true
+          route -n get default || true
+          ifconfig | grep -E '^[a-z]|inet ' || true
+
+      - name: Download mihomo
+        run: |
+          curl -sL -o mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-darwin-arm64-v1.19.35.gz
+          gunzip -f mihomo.gz && chmod +x mihomo && ./mihomo -v
+
+      - name: Generate config (A=real iface, B=nonexistent for fail-closed)
+        run: |
+          IFACE=$(route -n get default | awk '/interface:/{print $2}')
+          echo "default interface: $IFACE"
+          cat > config.yaml <<EOF
+          mixed-port: 7890
+          allow-lan: false
+          mode: rule
+          log-level: info
+          ipv6: true
+          find-process-mode: always
+          external-controller: 127.0.0.1:9090
+          secret: "ci-secret"
+          sniffer:
+            enable: true
+            sniff:
+              TLS: { ports: [443, 8443] }
+              HTTP: { ports: [80, 8080] }
+          tun:
+            enable: false
+            stack: system
+            auto-route: true
+            auto-detect-interface: false
+            strict-route: true
+            dns-hijack: [any:53, tcp://any:53]
+          dns:
+            enable: true
+            ipv6: true
+            enhanced-mode: fake-ip
+            fake-ip-range: 198.18.0.1/16
+            fake-ip-range6: fdfe:dcba:9876::1/64
+            fake-ip-filter: ["*.lan", "*.local"]
+            default-nameserver: [223.5.5.5]
+            nameserver: [223.5.5.5, 8.8.8.8]
+          proxies:
+            - { name: A-direct, type: direct, udp: true, interface-name: $IFACE }
+            - { name: B-direct, type: direct, udp: true, interface-name: en99nonexistent }
+          proxy-groups:
+            - { name: A-lane, type: select, proxies: [A-direct] }
+            - { name: B-lane, type: select, proxies: [B-direct] }
+            - { name: MAIN, type: select, proxies: [A-lane, B-lane] }
+          rules:
+            - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+            - PROCESS-NAME,curl,B-lane
+            - DOMAIN-SUFFIX,example.com,B-lane
+            - MATCH,MAIN
+          EOF
+          ./mihomo -t -d . -f config.yaml
+
+      - name: "Phase 1: proxy mode rule + process attribution"
+        run: |
+          ./mihomo -d . -f config.yaml > phase1.log 2>&1 &
+          echo $! > core.pid; sleep 3
+          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/version; echo
+          echo '--- curl via proxy (PROCESS-NAME -> B nonexistent, expect fail)'
+          curl -sS -m 10 -x http://127.0.0.1:7890 http://example.org/ -o /dev/null -w 'http=%{http_code}\n' || echo "curl failed as expected exit=$?"
+          echo '--- python via proxy (MATCH -> MAIN=A, expect success + attribution)'
+          python3 - <<'PY' &
+          import urllib.request, os, time
+          os.environ['http_proxy']='http://127.0.0.1:7890'
+          os.environ['https_proxy']='http://127.0.0.1:7890'
+          try:
+              print(urllib.request.urlopen('https://api.ipify.org', timeout=10).read())
+          except Exception as e:
+              print('python fetch error', e)
+          time.sleep(5)
+          PY
+          sleep 2
+          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -60
+          wait || true
+          kill $(cat core.pid) || true; sleep 1
+          echo '--- phase1 log'; cat phase1.log
+
+      - name: "Phase 2: TUN mode (sudo)"
+        run: |
+          sed -i '' 's/^  enable: false/  enable: true/' config.yaml
+          grep -A3 '^tun:' config.yaml
+          ./mihomo -t -d . -f config.yaml
+          echo '--- routes before'; route -n get default | grep -E 'gateway|interface'
+          sudo ./mihomo -d . -f config.yaml > phase2.log 2>&1 &
+          sleep 4
+          echo '--- utun interfaces'; ifconfig | grep -E '^utun' || echo 'no utun found'
+          echo '--- route during TUN'; route -n get default | grep -E 'gateway|interface' || true
+          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/version; echo
+          echo '--- curl direct (PROCESS-NAME -> B nonexistent, expect fail-closed)'
+          curl -sS -m 10 http://example.org/ -o /dev/null -w 'http=%{http_code}\n' || echo "curl failed as expected exit=$?"
+          echo '--- python direct (MATCH -> MAIN=A, expect success)'
+          python3 -c "import urllib.request; print(urllib.request.urlopen('https://api.ipify.org', timeout=10).read())" || echo 'python failed'
+          echo '--- connections snapshot'
+          curl -s -H 'Authorization: Bearer ci-secret' http://127.0.0.1:9090/connections | python3 -m json.tool | head -60
+          echo '--- stopping core'
+          sudo pkill -f 'mihomo -d' || true; sleep 2
+          echo '--- utun after stop'; ifconfig | grep -E '^utun' || echo 'no utun (restored)'
+          echo '--- route after stop'; route -n get default | grep -E 'gateway|interface'
+          echo '--- phase2 log'; cat phase2.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t0-logs
+          path: |
+            phase1.log
+            phase2.log
+            config.yaml
+            
