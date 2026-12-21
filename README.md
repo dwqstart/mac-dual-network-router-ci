@@ -12,3 +12,4 @@ nonexistent interface so B-bound traffic must fail instead of leaking to A.
 No secrets, no personal data.
 
 <!-- trigger run -->
+<!-- retrigger v2 2026-12-21 21:42 -->
